@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Simulador de Técnicas de Conmutación - Tarea 5</title>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f0f2f5; display: flex; flex-direction: column; align-items: center; padding: 20px; }
+        h1 { color: #333; }
+        .controls { margin-bottom: 20px; background: white; padding: 15px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+        button { padding: 10px 20px; margin: 0 5px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; transition: background 0.3s; }
+        button:hover { opacity: 0.9; transform: translateY(-1px); }
+        
+        /* Colores botones */
+        #btn-circuit { background-color: #3498db; color: white; }
+        #btn-packet { background-color: #e67e22; color: white; }
+        #btn-store { background-color: #9b59b6; color: white; }
+        #btn-atm { background-color: #2ecc71; color: white; }
+
+        canvas { background-color: #ffffff; border: 2px solid #ccc; border-radius: 4px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
+        .info-panel { margin-top: 15px; max-width: 800px; text-align: center; color: #555; background: #fff; padding: 15px; border-radius: 8px; border-left: 5px solid #333; }
+        #status-text { font-weight: bold; color: #000; }
+        
+        .legend { display: flex; gap: 15px; font-size: 0.85em; margin-top: 5px; justify-content: center;}
+        .dot { width: 10px; height: 10px; display: inline-block; border-radius: 50%; margin-right: 5px; }
+    </style>
+</head>
+<body>
+
+    <h1>Simulador de Técnicas de Conmutación</h1>
+    <p>Selecciona una técnica para ver la animación basada en tu investigación.</p>
+
+    <div class="controls">
+        <button id="btn-circuit" onclick="setMode('circuit')">1. Conmutación de Circuitos</button>
+        <button id="btn-packet" onclick="setMode('packet')">2. Conmutación de Paquetes (X.25)</button>
+        <button id="btn-store" onclick="setMode('store')">3. Store & Forward</button>
+        <button id="btn-atm" onclick="setMode('atm')">4. Celdas ATM</button>
+    </div>
+
+    <canvas id="netCanvas" width="800" height="300"></canvas>
+
+    <div class="info-panel">
+        <h3 id="mode-title">Selecciona un modo</h3>
+        <p id="mode-desc">Haz clic en los botones de arriba para iniciar la demostración.</p>
+        <div id="status-text">Estado: Esperando...</div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('netCanvas');
+        const ctx = canvas.getContext('2d');
+        let mode = '';
+        let animationId;
+        let packets = [];
+        let nodes = [
+            {x: 100, y: 150, label: "Emisor (A)"},
+            {x: 300, y: 50, label: "Nodo 1"},
+            {x: 300, y: 250, label: "Nodo 2"},
+            {x: 500, y: 150, label: "Nodo Central"},
+            {x: 700, y: 150, label: "Receptor (B)"}
+        ];
+        
+        // Estado para circuitos
+        let circuitState = 0; // 0: idle, 1: setup, 2: sending, 3: teardown
+        let circuitTimer = 0;
+
+        function drawNetwork() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // Dibujar enlaces (líneas)
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#ddd';
+            
+            // Definir conexiones
+            const links = [
+                [0, 1], [0, 2], [1, 3], [2, 3], [3, 4]
+            ];
+
+            links.forEach(link => {
+                let start = nodes[link[0]];
+                let end = nodes[link[1]];
+                
+                ctx.beginPath();
+                ctx.moveTo(start.x, start.y);
+                ctx.lineTo(end.x, end.y);
+                ctx.stroke();
+
+                // Si es modo circuito y estamos conectados, resaltar ruta
+                if (mode === 'circuit' && circuitState >= 1) {
+                    // Ruta elegida: 0 -> 1 -> 3 -> 4
+                    if ((link[0]===0 && link[1]===1) || (link[0]===1 && link[1]===3) || (link[0]===3 && link[1]===4)) {
+                        ctx.save();
+                        ctx.strokeStyle = circuitState === 1 ? 'orange' : (circuitState === 2 ? '#3498db' : 'red');
+                        ctx.lineWidth = 4;
+                        ctx.beginPath();
+                        ctx.moveTo(start.x, start.y);
+                        ctx.lineTo(end.x, end.y);
+                        ctx.stroke();
+                        ctx.restore();
+                    }
+                }
+            });
+
+            // Dibujar Nodos
+            nodes.forEach(node => {
+                ctx.fillStyle = '#333';
+                ctx.beginPath();
+                ctx.arc(node.x, node.y, 20, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#fff';
+                ctx.font = "12px Arial";
+                ctx.textAlign = "center";
+                ctx.fillText(node.label, node.x, node.y - 30);
+            });
+        }
+
+        class Packet {
+            constructor(path, type, label) {
+                this.path = path; // Array de indices de nodos [0, 1, 3, 4]
+                this.currentLeg = 0;
+                this.progress = 0;
+                this.type = type; // 'data', 'voice', 'cell'
+                this.label = label || "";
+                this.speed = 0.01;
+                this.waiting = 0; // Para store and forward
+                this.color = '#333';
+                
+                if (type === 'atm') { this.speed = 0.03; this.color = '#2ecc71'; } // Rápido
+                if (type === 'circuit') { this.speed = 0.02; this.color = '#3498db'; }
+                if (type === 'packet') { this.speed = 0.015; this.color = '#e67e22'; }
+                if (type === 'store') { this.speed = 0.02; this.color = '#9b59b6'; }
+            }
+
+            update() {
+                if (this.waiting > 0) {
+                    this.waiting--;
+                    return;
+                }
+
+                this.progress += this.speed;
+                if (this.progress >= 1) {
+                    this.progress = 0;
+                    this.currentLeg++;
+                    
+                    // Lógica específica Store & Forward
+                    if (mode === 'store' && this.currentLeg < this.path.length - 1) {
+                        this.waiting = 60; // Esperar 60 frames (simular chequeo de errores)
+                        document.getElementById('status-text').innerText = "Estado: Nodo verificando integridad del paquete (Store & Forward)...";
+                    }
+                }
+            }
+
+            draw() {
+                if (this.currentLeg >= this.path.length - 1) return;
+
+                const startNode = nodes[this.path[this.currentLeg]];
+                const endNode = nodes[this.path[this.currentLeg + 1]];
+
+                const x = startNode.x + (endNode.x - startNode.x) * this.progress;
+                const y = startNode.y + (endNode.y - startNode.y) * this.progress;
+
+                ctx.fillStyle = this.waiting > 0 ? 'red' : this.color; // Rojo si está "almacenando/procesando"
+                
+                if (this.type === 'atm') {
+                    ctx.fillRect(x-5, y-5, 10, 10); // ATM son celdas fijas (cuadrados)
+                } else {
+                    ctx.beginPath();
+                    ctx.arc(x, y, 8, 0, Math.PI * 2); // Paquetes son círculos
+                    ctx.fill();
+                    ctx.fillStyle = 'white';
+                    ctx.font = "8px Arial";
+                    ctx.fillText(this.label, x, y+3);
+                }
+            }
+            
+            isFinished() {
+                return this.currentLeg >= this.path.length - 1;
+            }
+        }
+
+        function setMode(newMode) {
+            mode = newMode;
+            packets = [];
+            circuitState = 0;
+            circuitTimer = 0;
+            
+            const title = document.getElementById('mode-title');
+            const desc = document.getElementById('mode-desc');
+            const status = document.getElementById('status-text');
+
+            if (mode === 'circuit') {
+                title.innerText = "1. Conmutación de Circuitos (RTPC)";
+                desc.innerText = "Simula una llamada telefónica. Primero se establece el camino físico (naranja), luego pasan los datos (azul) y al final se libera.";
+                status.innerText = "Estado: Estableciendo circuito dedicado...";
+                circuitState = 1; // Iniciar setup
+            } else if (mode === 'packet') {
+                title.innerText = "2. Conmutación de Paquetes (X.25 / Frame Relay)";
+                desc.innerText = "Los datos se dividen en paquetes. Nota cómo pueden tomar rutas distintas (camino de arriba o abajo) para llegar al destino.";
+                status.innerText = "Estado: Enviando ráfagas de paquetes...";
+            } else if (mode === 'store') {
+                title.innerText = "3. Entramado: Store and Forward";
+                desc.innerText = "El nodo recibe el paquete COMPLETO (se pone rojo), verifica errores (CRC) y solo si está bien, lo reenvía.";
+                status.innerText = "Estado: Enviando trama...";
+            } else if (mode === 'atm') {
+                title.innerText = "4. Celdas ATM (Alta Velocidad)";
+                desc.innerText = "Información dividida en celdas pequeñas y fijas (53 bytes). Flujo continuo y muy rápido, ideal para voz y video.";
+                status.innerText = "Estado: Transmisión de celdas a alta velocidad...";
+            }
+        }
+
+        function loop() {
+            drawNetwork();
+
+            // Lógica Específica por modo
+            if (mode === 'circuit') {
+                if (circuitState === 1) { // Setup
+                    circuitTimer++;
+                    if (circuitTimer > 100) {
+                        circuitState = 2; // Connected
+                        document.getElementById('status-text').innerText = "Estado: Circuito Establecido. Transmitiendo voz/datos...";
+                        // Lanzar paquetes continuos por la ruta reservada (0-1-3-4)
+                        if (circuitTimer % 20 === 0) packets.push(new Packet([0, 1, 3, 4], 'circuit', 'Voz'));
+                    }
+                } else if (circuitState === 2) { // Transmitting
+                    circuitTimer++;
+                    if (circuitTimer % 20 === 0) packets.push(new Packet([0, 1, 3, 4], 'circuit', 'Voz'));
+                    if (circuitTimer > 400) {
+                        circuitState = 3; // Teardown
+                        document.getElementById('status-text').innerText = "Estado: Fin de llamada. Liberando recursos.";
+                    }
+                } else if (circuitState === 3) {
+                    circuitTimer++;
+                    if (circuitTimer > 500) {
+                        circuitState = 0; // Reset
+                        packets = [];
+                        document.getElementById('status-text').innerText = "Estado: Línea libre.";
+                    }
+                }
+            } 
+            else if (mode === 'packet') {
+                // Generar paquetes aleatorios por rutas distintas
+                if (Math.random() < 0.05) {
+                    // Ruta A: 0-1-3-4, Ruta B: 0-2-3-4
+                    const path = Math.random() > 0.5 ? [0, 1, 3, 4] : [0, 2, 3, 4];
+                    const num = Math.floor(Math.random() * 9) + 1;
+                    packets.push(new Packet(path, 'packet', num));
+                }
+            }
+            else if (mode === 'store') {
+                // Solo un paquete a la vez para ver el efecto
+                if (packets.length === 0) {
+                     packets.push(new Packet([0, 1, 3, 4], 'store', 'CRC'));
+                }
+            }
+            else if (mode === 'atm') {
+                // Mucho tráfico, muy rápido, misma ruta (circuito virtual)
+                if (Math.random() < 0.2) {
+                    packets.push(new Packet([0, 2, 3, 4], 'atm', ''));
+                }
+            }
+
+            // Actualizar y dibujar paquetes
+            for (let i = packets.length - 1; i >= 0; i--) {
+                packets[i].update();
+                packets[i].draw();
+                if (packets[i].isFinished()) {
+                    packets.splice(i, 1);
+                }
+            }
+
+            requestAnimationFrame(loop);
+        }
+
+        // Iniciar
+        loop();
+    </script>
+</body>
+</html>
